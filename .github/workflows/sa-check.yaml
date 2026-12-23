@@ -1,0 +1,111 @@
+# Fork-only check for apache/apisix-helm-chart#1026 stacked on #1063; not part of either PR.
+name: ServiceAccount check (#1063 + #1026)
+on:
+  push:
+    branches: [test/sa-1063-1026]
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh-install, upgrade-from-3.1.0]
+    env:
+      NS: apisix
+      REL: apisix
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@v1.15.1
+        with:
+          cluster_name: kind
+      - name: Chart dependencies
+        run: |
+          helm repo add bitnami https://charts.bitnami.com/bitnami
+          helm repo add apisix https://apache.github.io/apisix-helm-chart
+          helm dependency build charts/apisix
+      - name: Install the released chart 3.1.0
+        if: matrix.scenario == 'upgrade-from-3.1.0'
+        run: |
+          helm install "$REL" apisix/apisix --version 3.1.0 -n "$NS" --create-namespace \
+            --set ingress-controller.enabled=true --wait --timeout 10m
+          before=$(kubectl -n "$NS" get deploy "$REL" -o jsonpath='{.spec.template.spec.serviceAccountName}')
+          echo "3.1.0: APISIX Deployment -> ${before:-<unset>}"
+          test "${before:-default}" = default
+      - name: Backend and first Ingress
+        if: matrix.scenario == 'upgrade-from-3.1.0'
+        run: &backend |
+          kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n "$NS" create deployment echo --image=registry.k8s.io/e2e-test-images/agnhost:2.53 \
+            --dry-run=client -o yaml -- /agnhost netexec --http-port=8080 | kubectl apply -f -
+          kubectl -n "$NS" expose deployment echo --port 8080 --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n "$NS" rollout status deployment/echo --timeout 3m
+          kubectl -n "$NS" create ingress echo-a --class apisix --rule "a.example/hostname=echo:8080" \
+            --dry-run=client -o yaml | kubectl apply -f -
+      - name: Route works before the upgrade
+        if: matrix.scenario == 'upgrade-from-3.1.0'
+        run: &probe-a |
+          pkill -f port-forward || true; sleep 1
+          kubectl -n "$NS" port-forward "svc/$REL-gateway" 9080:80 >/tmp/pf.log 2>&1 &
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /tmp/body -w '%{http_code}' -H 'Host: a.example' http://127.0.0.1:9080/hostname || true)
+            [ "$code" = 200 ] && { echo "a.example -> 200 $(cat /tmp/body)"; exit 0; }
+            sleep 3
+          done
+          echo "a.example last status $code"; cat /tmp/pf.log; exit 1
+      - name: Install or upgrade to this branch
+        run: |
+          helm upgrade --install "$REL" charts/apisix -n "$NS" --create-namespace \
+            --set ingress-controller.enabled=true --wait --timeout 10m
+          kubectl -n "$NS" rollout status "deployment/$REL" --timeout 5m
+          kubectl -n "$NS" rollout status "deployment/$REL-ingress-controller" --timeout 5m
+      - name: Backend and first Ingress (fresh install)
+        if: matrix.scenario == 'fresh-install'
+        run: *backend
+      - name: ServiceAccounts are distinct and each workload uses its own
+        run: |
+          kubectl -n "$NS" get serviceaccounts
+          kubectl -n "$NS" get pods -o custom-columns=POD:.metadata.name,SA:.spec.serviceAccountName,STATUS:.status.phase
+          gw=$(kubectl -n "$NS" get deploy "$REL" -o jsonpath='{.spec.template.spec.serviceAccountName}')
+          ic=$(kubectl -n "$NS" get deploy "$REL-ingress-controller" -o jsonpath='{.spec.template.spec.serviceAccountName}')
+          echo "APISIX Deployment -> $gw, controller Deployment -> $ic"
+          test "$gw" = "$REL-gateway"
+          test "$ic" = "$REL"
+          pods=$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=apisix -o name)
+          echo "APISIX pods: $(echo "$pods" | wc -w)"
+          test -n "$pods"
+          for p in $pods; do
+            test "$(kubectl -n "$NS" get "$p" -o jsonpath='{.spec.serviceAccountName}')" = "$REL-gateway"
+          done
+          test "$(kubectl -n "$NS" get sa "$REL-gateway" -o jsonpath='{.metadata.labels.app\.kubernetes\.io/name}')" = apisix
+      - name: The APISIX account has no permissions, the controller keeps its own
+        run: |
+          as_gw="system:serviceaccount:$NS:$REL-gateway"; as_ic="system:serviceaccount:$NS:$REL"
+          for r in ingresses.networking.k8s.io services endpoints secrets; do
+            printf '%-30s apisix=%s controller=%s\n' "list $r" \
+              "$(kubectl auth can-i list "$r" --as "$as_gw" -n "$NS" || true)" \
+              "$(kubectl auth can-i list "$r" --as "$as_ic" -n "$NS" || true)"
+          done
+          test "$(kubectl auth can-i list ingresses.networking.k8s.io --as "$as_gw" -n "$NS" || true)" = no
+          test "$(kubectl auth can-i list ingresses.networking.k8s.io --as "$as_ic" -n "$NS")" = yes
+      - name: The existing route still works
+        run: *probe-a
+      - name: The controller still syncs a new Ingress
+        run: |
+          kubectl -n "$NS" create ingress echo-b --class apisix --rule "b.example/hostname=echo:8080"
+          pkill -f 'port-forward' || true
+          kubectl -n "$NS" port-forward "svc/$REL-gateway" 9080:80 >/tmp/pf.log 2>&1 &
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /tmp/body -w '%{http_code}' -H 'Host: b.example' http://127.0.0.1:9080/hostname || true)
+            [ "$code" = 200 ] && { echo "b.example -> 200 $(cat /tmp/body)"; exit 0; }
+            sleep 3
+          done
+          echo "b.example last status $code"; exit 1
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl -n "$NS" get all,sa,ingress,rolebinding
+          kubectl get clusterrolebinding | grep -i apisix || true
+          kubectl -n "$NS" describe pods | tail -80
+          kubectl -n "$NS" logs "deployment/$REL-ingress-controller" --tail 80 || true
+          kubectl -n "$NS" logs "deployment/$REL" --tail 80 || true
